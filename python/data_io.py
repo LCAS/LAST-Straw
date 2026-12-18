@@ -1,45 +1,76 @@
-import os
+"""Load, save, and display a LAST-Straw XYZ scan."""
+
+import argparse
+from pathlib import Path
+
 import numpy as np
-import open3d as o3d
+
 
 def load_as_array(path):
-    # Loads the data from an .xyz file into a numpy array.
-    # Also returns a boolean indicating whether per-point labels are available.
-    data_array = np.loadtxt(data_dir + scans[0], comments='//') # raw data as np array, of shape (nx6) or (nx8) if labels are available.
-    labels_available = data_array.shape[1] == 8
-    return data_array, labels_available
+    """Return the point array and whether it has class and instance columns."""
+    data = np.loadtxt(path, comments="//", ndmin=2)
+    if data.size == 0 or data.shape[1] not in (6, 8):
+        raise ValueError(f"{path}: expected a non-empty XYZ file with 6 or 8 columns")
+    return data, data.shape[1] == 8
+
 
 def load_as_o3d_cloud(path):
-    # Loads the data from an .xyz file into an open3d point cloud object.
+    """Return an Open3D cloud, a label-column flag, and the labels or None."""
+    import open3d as o3d
+
     data, labels_available = load_as_array(path)
-    pc = o3d.geometry.PointCloud()
-    pc.points = o3d.utility.Vector3dVector(data[:,0:3])
-    pc.colors = o3d.utility.Vector3dVector(data[:,3:6]/255)
-    labels = None
-    if labels_available:
-        labels = data[:,6:]
-    return pc, labels_available, labels
+    cloud = o3d.geometry.PointCloud()
+    cloud.points = o3d.utility.Vector3dVector(data[:, :3])
+    cloud.colors = o3d.utility.Vector3dVector(data[:, 3:6] / 255)
+    labels = data[:, 6:].astype(int) if labels_available else None
+    return cloud, labels_available, labels
+
 
 def save_data_as_xyz(data, path):
-    # To save your own data in the same format as we used, you can use this function.
-    # Edit as needed with more or fewer columns.
-    with open(path, 'w') as f:
-        f.write("//X Y Z R G B class instance\n")
-        np.savetxt(f, data, fmt=['%.6f', '%.6f', '%.6f','%d', '%d', '%d'])
-    return
+    """Save XYZ, RGB in the range 0–255, and any class and instance columns."""
+    points = np.asarray(data)
+    if points.ndim != 2 or not len(points) or points.shape[1] not in (6, 8):
+        raise ValueError("expected a non-empty array with 6 or 8 columns")
+    columns = ["X", "Y", "Z", "R", "G", "B"]
+    if points.shape[1] == 8:
+        columns.extend(("class", "instance"))
+    np.savetxt(
+        path,
+        points,
+        fmt=["%.6f"] * 3 + ["%d"] * (points.shape[1] - 3),
+        header=" ".join(columns),
+        comments="//",
+    )
 
 
-if __name__ == '__main__':
-   
-   '''Example usage of the functions defined in this file'''
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scan", type=Path, help="Path to one .xyz scan")
+    parser.add_argument("--visualize", action="store_true", help="Display the scan with Open3D")
+    args = parser.parse_args()
 
-    # Please specify where the data set is located:
-    data_dir = '/home/.../'
-    
-    all_files = sorted(os.listdir(data_dir))
-    scans = [fname for fname in all_files if fname.endswith(".xyz")]
-    
-    # Load the first scan in the data set for example:
-    pointcloud, labels_available, labels = load_as_o3d_cloud(data_dir + scans[0])
-    # Visualize the point cloud:
-    o3d.visualization.draw_geometries([pointcloud])
+    try:
+        if args.visualize:
+            import open3d as o3d
+
+            cloud, labels_available, labels = load_as_o3d_cloud(args.scan)
+            point_count = len(cloud.points)
+            unannotated = np.count_nonzero(labels[:, 0] == -1) if labels_available else None
+        else:
+            data, labels_available = load_as_array(args.scan)
+            point_count = len(data)
+            unannotated = np.count_nonzero(data[:, 6] == -1) if labels_available else None
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    except ModuleNotFoundError as exc:
+        if exc.name != "open3d":
+            raise
+        parser.error("install Open3D to use --visualize")
+
+    print(f"{args.scan.name}: {point_count:,} points")
+    if labels_available:
+        print(f"Class and instance columns present, with {unannotated:,} unannotated points")
+    else:
+        print("XYZ and RGB columns only")
+    if args.visualize:
+        o3d.visualization.draw_geometries([cloud])

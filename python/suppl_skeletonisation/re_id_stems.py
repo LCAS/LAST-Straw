@@ -1,300 +1,145 @@
-import os
+"""Associate mapped stem skeletons with existing temporal leaf IDs."""
+
+import argparse
+import csv
 import json
+from pathlib import Path
+
 import numpy as np
-import open3d as o3d
-import matplotlib.pyplot as plt
-from matplotlib.cm import get_cmap
 from scipy.optimize import linear_sum_assignment
-from GraphMatching3D.graph_compare.graph_compare import create_adjacency_matrix, create_graph_from_adjacency_matrix, find_leaf_nodes
-import random
-random.seed(42)
 
-def load_as_array(path):
-    # Loads the data from an .xyz file into a numpy array.
-    # Also returns a boolean indicating whether per-point labels are available.  
-    data_array = np.loadtxt(path, comments='//') # raw data as np array, of shape (nx6) or (nx8) if labels are available.
-    labels_available = data_array.shape[1] == 8
-    return data_array, labels_available
+if __package__:
+    from .data_loader import load_annotated_xyz
+else:
+    from data_loader import load_annotated_xyz
 
-def load_as_o3d_cloud(path):
-    # Loads the data from an .xyz file into an open3d point cloud object.   
-    data, labels_available = load_as_array(path)
-    pc = o3d.geometry.PointCloud()
-    pc.points = o3d.utility.Vector3dVector(data[:,0:3])
-    pc.colors = o3d.utility.Vector3dVector(data[:,3:6]/255)
-    labels = None
-    if labels_available:
-        labels = data[:,6:]
-    return pc, labels_available, labels
 
-def save_data_as_xyz(data, path):
-    # To save your own data in the same format as we used, you can use this function.
-    # Edit as needed with more or fewer columns.
-    with open(path, 'w') as f:
-        f.write("//X Y Z R G B class instance\n")
-        np.savetxt(f, data, fmt=['%.6f', '%.6f', '%.6f','%d', '%d', '%d'])
-    return
+TRACKED_SCANS = {
+    "A2_20220512", "A2_20220519", "A2_20220525", "A2_20220531", "A2_20220608",
+    "B1_20220513", "B1_20220520",
+}
+HERE = Path(__file__).resolve().parent
 
-def filter_xyz(path, filename, selected_cats, filter_instances = False, return_ids = False):  
-          
-    class_cats = {"leaf":1, "petiole":2, "berry":3, "flower":4, "crown":5, "background":6, "other":7}
-    selected_cats = [class_cats[cat] for cat in selected_cats]
-    
-    with open(data_dir + filename + ".xyz") as f:
-        lines = (line for line in f if not line.startswith("//X")) 
-        data = np.loadtxt(lines,skiprows=1) 
 
-    entries = []
-    instances = []
-    for entry in data:        
-            x,y,z,r,g,b,semantic_label,instance_label = entry 
+def consolidated_inputs(dataset):
+    with (dataset / "scans.csv").open(encoding="utf-8-sig", newline="") as file:
+        scans = {
+            row["scan_id"]: dataset / row["xyz_file"]
+            for row in csv.DictReader(file)
+            if row["scan_id"] in TRACKED_SCANS
+        }
+    groups = {}
+    with (dataset / "skeletons.csv").open(encoding="utf-8-sig", newline="") as file:
+        for row in csv.DictReader(file):
+            scan = row["scan_id"]
+            if scan not in scans or row["mapping_status"] != "instance present with class 2":
+                continue
+            groups.setdefault(scan, []).append(
+                (dataset / row["skeleton_file"], int(row["published_stem_instance_id"]))
+            )
+    for scan, skeletons in sorted(groups.items()):
+        yield scan, scans[scan], skeletons, None
 
-            if  semantic_label in selected_cats:     
-                entries.append(entry)
-                instances.append(instance_label)
 
-    # Add function to filter out any disconnected clusters (?)
+def legacy_inputs(dataset, skeleton_dir):
+    leaf_ids = json.loads((HERE / "leaf_associations.json").read_text(encoding="utf-8"))
+    ply_to_local = json.loads((HERE / "ply_to_local.json").read_text(encoding="utf-8"))
+    for scan, mapping in sorted(leaf_ids.items()):
+        xyz = dataset / f"{scan}.xyz"
+        if not xyz.is_file():
+            continue
+        skeletons = [
+            (skeleton_dir / f"{name}.ply", int(local_id))
+            for name, local_id in sorted(ply_to_local.items())
+            if name.rsplit("_", 1)[0] == scan
+        ]
+        if skeletons:
+            yield scan, xyz, skeletons, mapping
 
-    if filter_instances:  
-        pcds = []   
-        instances = list(set(instances))     
-        points = [[]] * len(instances)        
-        inst_mapper = dict(zip(instances, np.arange(0,len(instances))))
-            
-        for x,y,z,r,g,b,semantic_label,instance_label in entries:
-            
-            if len(points[inst_mapper[instance_label]]) == 0:
-                points[inst_mapper[instance_label]] = [[x,y,z]]
-            else:                        
-                points[inst_mapper[instance_label]].append([x,y,z])            
-           
-        for inst in instances:           
-            inst_pts = np.array(points[inst_mapper[inst]])
-          
-            opcd = o3d.geometry.PointCloud()
-            opcd.points = o3d.utility.Vector3dVector(inst_pts)
-            pcds.append(opcd)
-            # o3d.io.write_point_cloud(f"Data/{filename}/petiole_{inst}.ply",opcd) 
-        if return_ids:
-             return pcds, np.array(instances).astype('int') 
-        return pcds                          
 
-    else:    
-        points = []
-        for x,y,z,r,g,b,semantic_label,instance_label in entries:      
-            points.append([x,y,z]) 
-        
-        points = np.array(points)
+def distal_endpoint(path, crown_center):
+    import open3d as o3d
 
-        opcd = o3d.geometry.PointCloud()
-        opcd.points = o3d.utility.Vector3dVector(points)
-        # o3d.io.write_point_cloud(f"Data/{filename}/selected.ply",opcd) 
-        return opcd 
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    line_set = o3d.io.read_line_set(str(path))
+    vertices = np.asarray(line_set.points)
+    edges = np.asarray(line_set.lines)
+    if len(vertices) < 2 or not len(edges):
+        raise ValueError(f"{path}: empty or invalid stem skeleton")
+    degrees = np.bincount(edges.ravel(), minlength=len(vertices))
+    ends = vertices[np.flatnonzero(degrees == 1)]
+    if not len(ends):
+        raise ValueError(f"{path}: stem skeleton has no endpoints")
+    return ends[np.argmax(np.linalg.norm(ends - crown_center, axis=1))]
 
-def generate_random_color(): 
-            r = random.randint(0, 255) 
-            g = random.randint(0, 255) 
-            b = random.randint(0, 255) 
-            return (r, g, b)          
-  
-def potential_stem_leaf_junctions(crown_centre, skel_files):
-    stem_junctions = []   
-    for i in range(0,len(skel_files)):
-        ply = skel_files[i]
-        nodes = np.asarray(ply.points)
-        edges = np.asarray(ply.lines)
-        adj_matrix = create_adjacency_matrix(edges,nodes)
-        graph = create_graph_from_adjacency_matrix(adj_matrix)
-        end_args  = find_leaf_nodes(graph)
-        end_pts = nodes[end_args]
-            
-            # remove the one closer to the crown
-        a = end_pts[0]
-        b = end_pts[1]
-        dist0 = np.linalg.norm(a-crown_centre)
-        dist1 = np.linalg.norm(b-crown_centre)
 
-        if dist0 < dist1: # a is closer to crown
-            stem_junctions.append(b)
-        else:
-            stem_junctions.append(a)
-    return stem_junctions
+def associate(xyz, skeletons, legacy_leaf_ids=None):
+    data = load_annotated_xyz(xyz)
+    crown = data[data[:, 6] == 5, :3]
+    leaves = data[data[:, 6] == 1]
+    stems = data[data[:, 6] == 2]
+    if not len(crown) or not len(leaves):
+        raise ValueError(f"{xyz}: crown and leaf points are required")
 
-def dict_to_string(associations):
-    string_associations = {}
-    for k,v in associations.items():
-        string_associations[str(k)] = str(v)
-    return string_associations
+    leaf_ids = np.unique(leaves[:, 7].astype(int))
+    centers = np.array([leaves[leaves[:, 7] == leaf_id, :3].mean(axis=0) for leaf_id in leaf_ids])
+    if legacy_leaf_ids is not None:
+        missing = set(map(str, leaf_ids)) - legacy_leaf_ids.keys()
+        if missing:
+            raise ValueError(f"{xyz}: local leaf IDs missing from the legacy map: {sorted(missing)}")
+        tracked_leaf_ids = [legacy_leaf_ids[str(leaf_id)] for leaf_id in leaf_ids]
+    else:
+        tracked_leaf_ids = leaf_ids
 
-if __name__ == '__main__':
-   
-    '''Example usage of the functions defined in this file'''
+    local_stems = [local_id for _, local_id in skeletons]
+    if len(set(local_stems)) != len(local_stems) or not set(local_stems) <= set(stems[:, 7].astype(int)):
+        raise ValueError(f"{xyz}: skeleton mapping does not uniquely identify class-2 instances")
+    crown_center = crown.mean(axis=0)
+    endpoints = np.array([distal_endpoint(file, crown_center) for file, _ in skeletons])
+    distances = np.linalg.norm(endpoints[:, None, :] - centers[None, :, :], axis=2)
+    stem_indices, leaf_indices = linear_sum_assignment(distances)
+    associations = {str(local_id): "-1" for local_id in local_stems}
+    for stem_index, leaf_index in zip(stem_indices, leaf_indices):
+        associations[str(local_stems[stem_index])] = str(tracked_leaf_ids[leaf_index])
+    return associations
 
-    # Please specify where the data set is located:
-    data_dir = 'path/to/files/Katrina/annotated/'
-    gt_skel_dir = "path/to/files/petiole_instances/gt"   
-    output = "stem_associations"
-    
-    all_files = sorted(os.listdir(data_dir))
-    scans = [fname for fname in all_files if fname.endswith(".xyz")]
-    
 
-    f = open("leaf_associations.json")
-    all_plants = json.load(f)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dataset", type=Path, help="Release root, or directory of legacy XYZ files")
+    parser.add_argument("output_dir", type=Path, help="Directory for generated JSON files")
+    parser.add_argument(
+        "--legacy-skeleton-dir", type=Path,
+        help="Use the bundled legacy annotation and skeleton maps with this PLY directory",
+    )
+    args = parser.parse_args()
+    outputs = [args.output_dir / name for name in ("stem_associations.json", "ply_to_local.json")]
+    if any(file.exists() for file in outputs):
+        parser.error("choose an output directory without existing association files")
+    if args.legacy_skeleton_dir:
+        inputs = legacy_inputs(args.dataset, args.legacy_skeleton_dir)
+    else:
+        inputs = consolidated_inputs(args.dataset)
 
-    file_name_assoc = {}
+    associations = {}
+    ply_to_local = {}
+    try:
+        for scan, xyz, skeletons, leaf_map in inputs:
+            associations[scan] = associate(xyz, skeletons, leaf_map)
+            ply_to_local.update({file.stem: str(local_id) for file, local_id in skeletons})
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    if not associations:
+        parser.error("found no tracked scans with mapped skeletons")
 
-    col_map = {}
-    unique_stems = {} # one of these per scan family (zara vs katrina)# stem id: unique stem id
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    for file, data in zip(outputs, (associations, ply_to_local)):
+        with file.open("x", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+            handle.write("\n")
+    print(f"Matched skeletons to leaves in {len(associations)} scans")
 
-    g_assoc = {}
-    old_corr = {}
 
-    ply_to_id = {}
-    
-    # Load the first scan in the data set for example:
-    for scan in scans:   
-        if scan[:-4] not in all_plants.keys():
-            print(f"{scan[:-4]} not associated yet")
-            continue 
-
-        print(scan)
-        pointcloud, labels_available, labels = load_as_o3d_cloud(data_dir + scan)
-        # Visualize the point cloud:
-        class_labels = labels[:,0].astype('float')
-        instance_labels = labels[:,1].astype('float') 
-        
-        # filter for leaf class        
-        leaves, ids = filter_xyz(data_dir, scan[:-4], ['leaf'], filter_instances=True, return_ids = True)  
-        stems, local_stem_ids = filter_xyz(data_dir, scan[:-4], ['petiole'], filter_instances=True, return_ids = True)  
-              
-        # continue
-        crown = filter_xyz(data_dir, scan[:-4], ['crown'], filter_instances=False, return_ids = False)
-
-        crown_centre = np.mean(np.asarray(crown.points),axis=0)  
-        leaf_junctions =  [np.mean(np.asarray(leaf.points),axis=0)  for leaf in leaves]     
-                 
-        # ---- Update to global instance IDs                
-
-        global_leaf_ids = []
-        for i in ids:
-            label_map = all_plants[scan[:-4]]  
-            # print(label_map)           
-            global_leaf_ids.append(label_map[str(i)]) 
-        
-        # populate col map
-        combined = []
-        for i in global_leaf_ids:
-            if i not in col_map.keys():
-                col_map[i] = generate_random_color()
-                 
-        # associate stems and leaves
-        # load stem gt skels
-               
-        skel_files = []
-        for i in range(0,len(local_stem_ids)): #  because stem ids were saved like this in data_loader
-            path = f"{gt_skel_dir}/{scan[:-4]}_{i}.ply"
-            ply = o3d.io.read_line_set(path)   
-            skel_files.append(ply)      
-              
-              
-            ply_to_id[f"{scan[:-4]}_{i}"] = local_stem_ids[i]
-
-        print(np.arange(0,len(local_stem_ids)))
-        print(local_stem_ids)
-        
-        # get end pts
-        stem_junctions = potential_stem_leaf_junctions(crown_centre, skel_files)
-
-        n_stems = len(stem_junctions)
-        n_leaves = len(leaf_junctions)
-        cost_matrix = np.zeros((n_stems,n_leaves))  
-
-        for i in range(0,n_stems):
-            for j in range(0,n_leaves):
-                cost_matrix[i][j] = np.linalg.norm(stem_junctions[i] - leaf_junctions[j])       
-          
-        # assign least cost end pt to the leaf   
-        s_ind, l_ind = linear_sum_assignment(cost_matrix, maximize=False) # these are just indicies NOT ids
-        
-        # LOCAL stem identified:  unique stem_id (across scans) :      
-        for i in local_stem_ids:
-            i = int(i)
-            if len(unique_stems) == 0:
-                new_val = 0
-            else:
-                new_val = max(unique_stems.values()) + 1 
-            # unique_stems[new_key] = 
-            unique_stems[f"{scan[:-4]}_{i}"] = new_val 
-        # unique stems: {'katrina2_20220512_3': 0, 'katrina2_20220512_6': 1}   
-
-        this_scan = {}
-        for i in local_stem_ids:
-            # if i not in this_scan.keys():
-            this_scan[str(i)] = -1           
-                              
-        correspondence = {} # global stem id: global leaf ----- HERE trying to flip the logic so it works
-        
-        for i in range(0,len(s_ind)):         
-            local_id = local_stem_ids[s_ind[i]] # eg 3 -> map to zero
-            unique_global_s = unique_stems[f"{scan[:-4]}_{local_id}"]
-            correspondence[unique_global_s] = global_leaf_ids[l_ind[i]]  
-
-            this_scan[f"{local_id}"] = global_leaf_ids[l_ind[i]] 
-
-        # print(correspondence)
-        for k,v in correspondence.items():
-            if v not in old_corr.values():
-                if len(g_assoc) == 0:
-                    g_assoc[k] = 0 
-                else:
-                    vals = g_assoc.values()
-                    new_gid = max(vals)+1         
-                    g_assoc[k] = new_gid
-            else: # we have seen this global id before                
-                matching_key = list(old_corr.keys())[list(old_corr.values()).index(v)]
-                g_id = g_assoc[matching_key]
-                g_assoc[k] = g_id
-        
-        old_corr = correspondence
-               
-        # this_scan = {}      
-
-        
-        file_name_assoc[scan[:-4]] = dict_to_string(this_scan) # local to global ids
-               
-        stem_col_map = {}
-        for i in local_stem_ids:            
-            g_id = unique_stems[f"{scan[:-4]}_{i}"]     
-            if g_id in correspondence.keys():                                     
-                stem_col_map[g_id] = col_map[correspondence[g_id]]
-            else:                    
-                stem_col_map[g_id] = generate_random_color()           
-
-        # ---- recolour each leaf according to id     
-        for i in range(0,len(leaves)): #                   
-            colours = np.ones((len(np.array(leaves[i].points)),3)) * col_map[global_leaf_ids[i]]   
-            colours = np.array(colours)/255  
-            leaves[i].colors = o3d.utility.Vector3dVector(np.asarray(colours))               
-
-        for i in range(0,len(stems)): #    
-            colours = np.ones((len(np.array(stems[i].points)),3)) * stem_col_map[unique_stems[f"{scan[:-4]}_{local_stem_ids[i]}"]]   
-            colours = np.array(colours)/255 
-            stems[i].colors = o3d.utility.Vector3dVector(np.asarray(colours))  
-        
-        organs = leaves.copy()
-        organs.extend(stems)
-        # print(associations)
-        
-        # o3d.visualization.draw_geometries([*organs,*skel_files])  
-
-    # write to json for stems: original ids : global ids
-    # string_associations = dict_to_string(associations)
-
-    # print('final')
-    # print(associations)
-    with open(f"{output}.json", 'w') as f:
-        json.dump(file_name_assoc, f)
-
-    with open(f"ply_to_local.json","w") as f:
-        json.dump(dict_to_string(ply_to_id),f)
+if __name__ == "__main__":
+    main()
