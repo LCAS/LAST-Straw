@@ -1,3 +1,7 @@
+import argparse
+import csv
+from pathlib import Path
+
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -8,50 +12,45 @@ import open3d as o3d
 from scipy.spatial.transform import Rotation as R
 
 
-def dict_to_int(associations):
-    int_assoc = {}
-    for k, v in associations.items():
-        int_assoc[int(k)] = int(v)
-    return int_assoc
+def read_tracked_lengths(dataset, associations_path, lengths_path):
+    associations = json.loads(associations_path.read_text(encoding="utf-8"))
+    with (dataset / "skeletons.csv").open(encoding="utf-8-sig", newline="") as file:
+        skeletons = {
+            Path(row["skeleton_file"]).stem: (row["scan_id"], row["published_stem_instance_id"])
+            for row in csv.DictReader(file)
+            if row["mapping_status"] == "instance present with class 2"
+        }
+
+    rows = []
+    with lengths_path.open(encoding="utf-8-sig") as file:
+        for line_number, line in enumerate(file, start=1):
+            if not line.strip():
+                continue
+            fields = line.split()
+            if len(fields) != 2:
+                raise ValueError(f"{lengths_path}:{line_number}: expected a PLY filename and a length")
+            filename, length = fields
+            name = Path(filename).stem
+            if name not in skeletons:
+                continue
+            scan, stem_id = skeletons[name]
+            track_id = str(associations.get(scan, {}).get(str(stem_id), "-1"))
+            if track_id == "-1":
+                continue
+            plant, date = scan.rsplit("_", 1)
+            rows.append({
+                "name": name, "scan": scan, "plant_name": plant,
+                "date": date, "instance": track_id, "length": float(length),
+            })
+    return rows
 
 
-def load_df():
-    f = open("stem_associations.json")
-    associations = json.load(f)  # stem unique id -> global stem id
-
-    f2 = open("ply_to_local.json")
-    ply_associations = json.load(f2)
-
-    df = pd.read_csv("Results/xu_length.txt", sep=" ", names=["name", "length"])
-
-    df["scan"] = (
-        df["name"].str.split("_", n=2, expand=True).iloc[:, 0]
-        + "_"
-        + df["name"].str.split("_", n=2, expand=True).iloc[:, 1]
-    )
-    df["name"] = (
-        df["name"].str.split(".", n=2, expand=True).iloc[:, 0]
-    )  # the name saved on file (ply name)
-    df["plant_name"] = df["name"].str.split("_", n=2, expand=True).iloc[:, 0]
-    df["date"] = df["name"].str.split("_", n=2, expand=True).iloc[:, 1]
+def load_df(dataset, associations_path, lengths_path):
+    rows = read_tracked_lengths(dataset, associations_path, lengths_path)
+    if not rows:
+        raise ValueError("No measured stems match the tracked instances in the dataset manifests")
+    df = pd.DataFrame(rows)
     df["date"] = pd.to_datetime(df["date"], format="%Y%m%d")
-
-    # Not associated yet
-    df = df[df["plant_name"] == "katrina2"]
-    df = df[df["scan"] != "katrina2_20220721"]
-    df = df[df["scan"] != "katrina2_20220729"]
-
-    def map_id(row):
-        # map name + ply instance to stem id to global id
-        local_id = ply_associations[row["name"]]
-        global_id = associations[row["scan"]][str(local_id)]
-        return global_id
-
-    df["instance"] = df.apply(map_id, axis=1)
-
-    df = df[df["instance"] != "-1"]
-
-    df["length"] = df["length"].astype("float")
     return df
 
 
@@ -61,7 +60,7 @@ def plot_length_over_time(instance_df):
     # plt.gcf().set_size_inches(10, 6)
     fig = plt.figure()
     for name, instance in instance_df:
-        if not all(instance["plant_name"].values == "katrina2"):
+        if not all(instance["plant_name"].values == "A2"):
             continue
 
         if len(instance) < 2:
@@ -210,13 +209,20 @@ def plot_instance_over_time(instance_df, data_dir):
         # plt.show()
 
 
-if __name__ == "__main__":
-    data_dir = "path/to/files/petiole_instances/"
+def main():
+    parser = argparse.ArgumentParser(description="Plot the A2 stem-length tracks")
+    parser.add_argument("dataset", type=Path, help="LAST-Straw dataset directory")
+    parser.add_argument("stem_clouds", type=Path, help="PLY point clouds named after their skeletons")
+    parser.add_argument("--associations", type=Path, default=Path(__file__).with_name("stem_associations.json"))
+    parser.add_argument("--lengths", type=Path, default=Path("Results/xu_length.txt"))
+    args = parser.parse_args()
 
-    df = load_df()
-
-    instance_df = df.groupby("instance")
-
+    df = load_df(args.dataset, args.associations, args.lengths)
+    instance_df = df[df["plant_name"] == "A2"].groupby("instance")
+    Path("Results/images/Time-series").mkdir(parents=True, exist_ok=True)
     plot_length_over_time(instance_df)
+    plot_instance_over_time(instance_df, args.stem_clouds)
 
-    plot_instance_over_time(instance_df, data_dir)
+
+if __name__ == "__main__":
+    main()

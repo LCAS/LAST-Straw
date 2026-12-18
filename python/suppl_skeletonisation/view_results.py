@@ -5,7 +5,7 @@ from mpl_toolkits.mplot3d import Axes3D
 import numpy as np
 
 method = 'xu'
-filename = 'katrina2_20220729_24.ply'
+filename = 'A2_20220729_24.ply'
 
 def plot_skel(ax, lineset, color='red', s=0.5, label=None):
     nodes = np.array(lineset.points)
@@ -72,25 +72,25 @@ plt.axis('off')
 plt.savefig(f"Results/images/{filename[:-4]}_{method}.png", bbox_inches='tight', dpi=300)
 
 
-# 'katrina2_20220531_3.ply'
+# 'A2_20220531_3.ply'
 # ax.view_init(elev=-46, azim=-45)
 # ax.set_xlim([-50, 10])  # Adjust the X-axis limits
 # ax.set_ylim([375, 445])  # Adjust the Y-axis limits
 # ax.set_zlim([120,220])   # Adjust the Z-axis limits
 
-# katrina2_20220729_19
+# A2_20220729_19
 # ax.view_init(elev=82, azim=-138)
 # ax.set_xlim([-200, -130])  # Adjust the X-axis limits
 # ax.set_ylim([120, 200])  # Adjust the Y-axis limits
 # ax.set_zlim([110,210]) 
 
-# katrina2_20220729_2
+# A2_20220729_2
 # ax.view_init(elev=93, azim=-135)
 # ax.set_xlim([-100, 20])  # Adjust the X-axis limits
 # ax.set_ylim([200, 270])  # Adjust the Y-axis limits
 # ax.set_zlim([110,150]) 
 
-# katrina2_20220608_3
+# A2_20220608_3
 # x.view_init(elev=-35, azim=-135)
 # ax.set_xlim([-20, 20])  # Adjust the X-axis limits
 # ax.set_ylim([140,200])  # Adjust the Y-axis limits

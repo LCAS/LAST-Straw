@@ -4,9 +4,9 @@ import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
 import numpy as np
 
-data_dir = 'path/to/files/Katrina/annotated'
+data_dir = 'path/to/LAST-Straw/variety_A'
 method = 'none'
-plant_name = 'katrina2_20220729'
+plant_name = 'A2_20220729'
 
 def plot_skel(ax, lineset, color='red', s=0.5, label=None):
     nodes = np.array(lineset.points)
@@ -28,9 +28,9 @@ filenames = os.listdir("path/to/files/petiole_instances/gt/")
 
 # filter by plant name
 filenames = [s for s in filenames if plant_name in s]
-# filenames = ['katrina2_20220729_11']
+# filenames = ['A2_20220729_11']
 
-original = o3d.io.read_point_cloud(f"{data_dir}/{plant_name}.xyz") ###
+original = o3d.io.read_point_cloud(f"{data_dir}/{plant_name}_a.xyz") ###
 # original.paint_uniform_color([0,0,0])
 points = np.array(original.points)
 indices = np.random.choice(len(points), 40000)
@@ -42,7 +42,7 @@ ax = fig.add_subplot(111, projection="3d")
 ax.scatter([X[0] for X in points], [X[1] for X in points], [X[2]
                     for X in points], alpha=1, color='grey', s=0.1, label='raw points')
 
-special_filenames = ["katrina2_20220729_2","katrina2_20220729_19","katrina2_20220729_20"]
+special_filenames = ["A2_20220729_2","A2_20220729_19","A2_20220729_20"]
 
 for filename in filenames:
     if filename[-4:] == ".ply":   

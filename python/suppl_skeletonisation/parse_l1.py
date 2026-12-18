@@ -157,7 +157,7 @@ def generate_skeleton(name):
 if __name__ == "__main__":  
     
     # filenames = os.listdir(f"Results/l1_medial/raw/")  
-    filenames = ['katrina2_20220729_11.skel']
+    filenames = ['A2_20220729_11.skel']
     # print(filenames)
     for filename in filenames:      
         if  filename[-4:] == '.ply' :

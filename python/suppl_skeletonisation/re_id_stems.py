@@ -18,10 +18,9 @@ TRACKED_SCANS = {
     "A2_20220512", "A2_20220519", "A2_20220525", "A2_20220531", "A2_20220608",
     "B1_20220513", "B1_20220520",
 }
-HERE = Path(__file__).resolve().parent
 
 
-def consolidated_inputs(dataset):
+def dataset_inputs(dataset):
     with (dataset / "scans.csv").open(encoding="utf-8-sig", newline="") as file:
         scans = {
             row["scan_id"]: dataset / row["xyz_file"]
@@ -38,23 +37,7 @@ def consolidated_inputs(dataset):
                 (dataset / row["skeleton_file"], int(row["published_stem_instance_id"]))
             )
     for scan, skeletons in sorted(groups.items()):
-        yield scan, scans[scan], skeletons, None
-
-
-def legacy_inputs(dataset, skeleton_dir):
-    leaf_ids = json.loads((HERE / "leaf_associations.json").read_text(encoding="utf-8"))
-    ply_to_local = json.loads((HERE / "ply_to_local.json").read_text(encoding="utf-8"))
-    for scan, mapping in sorted(leaf_ids.items()):
-        xyz = dataset / f"{scan}.xyz"
-        if not xyz.is_file():
-            continue
-        skeletons = [
-            (skeleton_dir / f"{name}.ply", int(local_id))
-            for name, local_id in sorted(ply_to_local.items())
-            if name.rsplit("_", 1)[0] == scan
-        ]
-        if skeletons:
-            yield scan, xyz, skeletons, mapping
+        yield scan, scans[scan], skeletons
 
 
 def distal_endpoint(path, crown_center):
@@ -74,7 +57,7 @@ def distal_endpoint(path, crown_center):
     return ends[np.argmax(np.linalg.norm(ends - crown_center, axis=1))]
 
 
-def associate(xyz, skeletons, legacy_leaf_ids=None):
+def associate(xyz, skeletons):
     data = load_annotated_xyz(xyz)
     crown = data[data[:, 6] == 5, :3]
     leaves = data[data[:, 6] == 1]
@@ -84,13 +67,6 @@ def associate(xyz, skeletons, legacy_leaf_ids=None):
 
     leaf_ids = np.unique(leaves[:, 7].astype(int))
     centers = np.array([leaves[leaves[:, 7] == leaf_id, :3].mean(axis=0) for leaf_id in leaf_ids])
-    if legacy_leaf_ids is not None:
-        missing = set(map(str, leaf_ids)) - legacy_leaf_ids.keys()
-        if missing:
-            raise ValueError(f"{xyz}: local leaf IDs missing from the legacy map: {sorted(missing)}")
-        tracked_leaf_ids = [legacy_leaf_ids[str(leaf_id)] for leaf_id in leaf_ids]
-    else:
-        tracked_leaf_ids = leaf_ids
 
     local_stems = [local_id for _, local_id in skeletons]
     if len(set(local_stems)) != len(local_stems) or not set(local_stems) <= set(stems[:, 7].astype(int)):
@@ -101,32 +77,24 @@ def associate(xyz, skeletons, legacy_leaf_ids=None):
     stem_indices, leaf_indices = linear_sum_assignment(distances)
     associations = {str(local_id): "-1" for local_id in local_stems}
     for stem_index, leaf_index in zip(stem_indices, leaf_indices):
-        associations[str(local_stems[stem_index])] = str(tracked_leaf_ids[leaf_index])
+        associations[str(local_stems[stem_index])] = str(leaf_ids[leaf_index])
     return associations
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", type=Path, help="Release root, or directory of legacy XYZ files")
+    parser.add_argument("dataset", type=Path, help="LAST-Straw dataset directory")
     parser.add_argument("output_dir", type=Path, help="Directory for generated JSON files")
-    parser.add_argument(
-        "--legacy-skeleton-dir", type=Path,
-        help="Use the bundled legacy annotation and skeleton maps with this PLY directory",
-    )
     args = parser.parse_args()
     outputs = [args.output_dir / name for name in ("stem_associations.json", "ply_to_local.json")]
     if any(file.exists() for file in outputs):
         parser.error("choose an output directory without existing association files")
-    if args.legacy_skeleton_dir:
-        inputs = legacy_inputs(args.dataset, args.legacy_skeleton_dir)
-    else:
-        inputs = consolidated_inputs(args.dataset)
 
     associations = {}
     ply_to_local = {}
     try:
-        for scan, xyz, skeletons, leaf_map in inputs:
-            associations[scan] = associate(xyz, skeletons, leaf_map)
+        for scan, xyz, skeletons in dataset_inputs(args.dataset):
+            associations[scan] = associate(xyz, skeletons)
             ply_to_local.update({file.stem: str(local_id) for file, local_id in skeletons})
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
